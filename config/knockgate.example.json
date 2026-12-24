@@ -1,0 +1,14 @@
+
+{
+  "version": 1,
+  "core": {
+    "mode": "BOOTSTRAP",
+    "heartbeat_interval": "30s"
+  },
+  "network": {
+    "control_port": 39450
+  },
+  "logging": {
+    "level": "info"
+  }
+}

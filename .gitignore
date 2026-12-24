@@ -35,3 +35,5 @@ go.work.sum
 # OS files
 .DS_Store
 Thumbs.db
+# Local KnockGate configuration
+/config/knockgate.json

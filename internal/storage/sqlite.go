@@ -5,7 +5,6 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"net/url"
 	"path/filepath"
 	"strings"
 	"time"
@@ -33,10 +32,7 @@ func OpenSQLite(path string) (*sql.DB, error) {
 			return nil, fmt.Errorf("cannot resolve database path: %w", err)
 		}
 
-		dsn = (&url.URL{
-			Scheme: "file",
-			Path:   filepath.ToSlash(absolutePath),
-		}).String()
+		dsn = absolutePath
 	}
 
 	db, err := sql.Open(driverName, dsn)
@@ -51,12 +47,12 @@ func OpenSQLite(path string) (*sql.DB, error) {
 	defer cancel()
 
 	if err := db.PingContext(ctx); err != nil {
-		db.Close()
+		_ = db.Close()
 		return nil, fmt.Errorf("SQLite connection failed: %w", err)
 	}
 
 	if err := configureSQLite(ctx, db, path == ":memory:"); err != nil {
-		db.Close()
+		_ = db.Close()
 		return nil, err
 	}
 
@@ -75,7 +71,11 @@ func configureSQLite(ctx context.Context, db *sql.DB, inMemory bool) error {
 
 	for _, pragma := range pragmas {
 		if _, err := db.ExecContext(ctx, pragma); err != nil {
-			return fmt.Errorf("SQLite initialization failed (%s): %w", pragma, err)
+			return fmt.Errorf(
+				"SQLite initialization failed (%s): %w",
+				pragma,
+				err,
+			)
 		}
 	}
 

@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"testing"
 )
 
@@ -27,15 +28,18 @@ func TestMigrateCreatesInitialSchema(t *testing.T) {
 		t.Fatalf("schema version = %d, want %d", version, currentSchemaVersion)
 	}
 
-	var tableName string
-	err = db.QueryRow(`
-		SELECT name
-		FROM sqlite_master
-		WHERE type = 'table' AND name = 'schema_metadata'
-	`).Scan(&tableName)
+	for _, table := range []string{"schema_metadata", "devices"} {
+		var name string
 
-	if err != nil {
-		t.Fatalf("schema_metadata table was not created: %v", err)
+		err := db.QueryRow(`
+			SELECT name
+			FROM sqlite_master
+			WHERE type = 'table' AND name = ?
+		`, table).Scan(&name)
+
+		if err != nil {
+			t.Fatalf("table %q was not created: %v", table, err)
+		}
 	}
 }
 
@@ -73,9 +77,9 @@ func TestMigrateRejectsNewerSchemaVersion(t *testing.T) {
 	}
 	defer db.Close()
 
-	const newerVersion = currentSchemaVersion + 1
+	newerVersion := currentSchemaVersion + 1
 
-	if _, err := db.Exec("PRAGMA user_version = 2"); err != nil {
+	if _, err := db.Exec(fmt.Sprintf("PRAGMA user_version = %d", newerVersion)); err != nil {
 		t.Fatalf("cannot set schema version: %v", err)
 	}
 
@@ -94,6 +98,21 @@ func TestMigrateRejectsNewerSchemaVersion(t *testing.T) {
 	}
 }
 
+func noOpMigration(context.Context, *sql.Tx) error {
+	return nil
+}
+
+func migrationSequence(first migration) []migration {
+	return []migration{
+		first,
+		{
+			version: 2,
+			name:    "second_migration",
+			up:      noOpMigration,
+		},
+	}
+}
+
 func TestMigrationFailureRollsBack(t *testing.T) {
 	db, err := OpenSQLite(":memory:")
 	if err != nil {
@@ -103,31 +122,25 @@ func TestMigrationFailureRollsBack(t *testing.T) {
 
 	expectedErr := errors.New("simulated migration failure")
 
-	testMigrations := []migration{
-		{
-			version: 1,
-			name:    "failing_migration",
-			up: func(ctx context.Context, tx *sql.Tx) error {
-				if _, err := tx.ExecContext(ctx, `
-					CREATE TABLE rollback_test (
-						id INTEGER PRIMARY KEY
-					)
-				`); err != nil {
-					return err
-				}
+	testMigrations := migrationSequence(migration{
+		version: 1,
+		name:    "failing_migration",
+		up: func(ctx context.Context, tx *sql.Tx) error {
+			if _, err := tx.ExecContext(ctx, `
+				CREATE TABLE rollback_test (
+					id INTEGER PRIMARY KEY
+				)
+			`); err != nil {
+				return err
+			}
 
-				return expectedErr
-			},
+			return expectedErr
 		},
-	}
+	})
 
 	err = migrateWithMigrations(context.Background(), db, testMigrations)
-	if err == nil {
-		t.Fatal("migration expected an error")
-	}
-
 	if !errors.Is(err, expectedErr) {
-		t.Fatalf("migration error = %v, want wrapped error %v", err, expectedErr)
+		t.Fatalf("migration error = %v, want %v", err, expectedErr)
 	}
 
 	var count int
@@ -162,8 +175,6 @@ func TestMigrateRejectsNilDatabase(t *testing.T) {
 	}
 }
 
-var _ *sql.DB
-
 func TestValidateMigrationsRejectsInvalidSequence(t *testing.T) {
 	tests := []struct {
 		name       string
@@ -176,26 +187,29 @@ func TestValidateMigrationsRejectsInvalidSequence(t *testing.T) {
 		{
 			name: "duplicate version",
 			migrations: []migration{
-				{version: 1, name: "first", up: initializeSchema},
-				{version: 1, name: "duplicate", up: initializeSchema},
+				{version: 1, name: "first", up: noOpMigration},
+				{version: 1, name: "duplicate", up: noOpMigration},
 			},
 		},
 		{
 			name: "missing implementation",
 			migrations: []migration{
 				{version: 1, name: "missing_handler", up: nil},
+				{version: 2, name: "second", up: noOpMigration},
 			},
 		},
 		{
 			name: "empty name",
 			migrations: []migration{
-				{version: 1, name: "", up: initializeSchema},
+				{version: 1, name: "", up: noOpMigration},
+				{version: 2, name: "second", up: noOpMigration},
 			},
 		},
 		{
 			name: "wrong version",
 			migrations: []migration{
-				{version: 2, name: "wrong_version", up: initializeSchema},
+				{version: 2, name: "wrong_version", up: noOpMigration},
+				{version: 2, name: "second", up: noOpMigration},
 			},
 		},
 	}
@@ -221,26 +235,24 @@ func TestCancelledMigrationRollsBack(t *testing.T) {
 
 	started := make(chan struct{})
 
-	testMigrations := []migration{
-		{
-			version: 1,
-			name:    "cancelled_migration",
-			up: func(ctx context.Context, tx *sql.Tx) error {
-				if _, err := tx.ExecContext(ctx, `
-					CREATE TABLE cancelled_test (
-						id INTEGER PRIMARY KEY
-					)
-				`); err != nil {
-					return err
-				}
+	testMigrations := migrationSequence(migration{
+		version: 1,
+		name:    "cancelled_migration",
+		up: func(ctx context.Context, tx *sql.Tx) error {
+			if _, err := tx.ExecContext(ctx, `
+				CREATE TABLE cancelled_test (
+					id INTEGER PRIMARY KEY
+				)
+			`); err != nil {
+				return err
+			}
 
-				close(started)
-				<-ctx.Done()
+			close(started)
+			<-ctx.Done()
 
-				return ctx.Err()
-			},
+			return ctx.Err()
 		},
-	}
+	})
 
 	result := make(chan error, 1)
 

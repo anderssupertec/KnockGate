@@ -7,7 +7,7 @@ import (
 	"fmt"
 )
 
-const currentSchemaVersion = 1
+const currentSchemaVersion = 2
 
 type migration struct {
 	version int
@@ -20,6 +20,11 @@ var migrations = []migration{
 		version: 1,
 		name:    "initialize_schema",
 		up:      initializeSchema,
+	},
+	{
+		version: 2,
+		name:    "create_devices_table",
+		up:      createDevicesTable,
 	},
 }
 
@@ -81,6 +86,7 @@ func migrateWithMigrations(
 	}
 
 	var currentVersion int
+
 	if err := db.QueryRowContext(ctx, "PRAGMA user_version").Scan(&currentVersion); err != nil {
 		return fmt.Errorf("cannot read database schema version: %w", err)
 	}
@@ -122,7 +128,11 @@ func migrateWithMigrations(
 			fmt.Sprintf("PRAGMA user_version = %d", item.version),
 		); err != nil {
 			_ = tx.Rollback()
-			return fmt.Errorf("cannot update schema version for migration %q: %w", item.name, err)
+			return fmt.Errorf(
+				"cannot update schema version for migration %q: %w",
+				item.name,
+				err,
+			)
 		}
 
 		if err := tx.Commit(); err != nil {
@@ -151,6 +161,55 @@ func initializeSchema(ctx context.Context, tx *sql.Tx) error {
 		)
 	`); err != nil {
 		return fmt.Errorf("cannot create schema_metadata table: %w", err)
+	}
+
+	return nil
+}
+
+func createDevicesTable(ctx context.Context, tx *sql.Tx) error {
+	if _, err := tx.ExecContext(ctx, `
+		CREATE TABLE devices (
+			client_id INTEGER PRIMARY KEY
+				CHECK (client_id BETWEEN 1 AND 4294967295),
+
+			name TEXT NOT NULL
+				CHECK (
+					length(trim(name)) BETWEEN 1 AND 128
+				),
+
+			status TEXT NOT NULL
+				CHECK (
+					status IN (
+						'PENDING',
+						'ACTIVE',
+						'REVOKED',
+						'DISABLED'
+					)
+				),
+
+			created_at INTEGER NOT NULL,
+			updated_at INTEGER NOT NULL,
+
+			expires_at INTEGER,
+			revoked_at INTEGER,
+
+			CHECK (updated_at >= created_at),
+
+			CHECK (
+				(status = 'REVOKED' AND revoked_at IS NOT NULL)
+				OR
+				(status != 'REVOKED' AND revoked_at IS NULL)
+			)
+		)
+	`); err != nil {
+		return fmt.Errorf("cannot create devices table: %w", err)
+	}
+
+	if _, err := tx.ExecContext(ctx, `
+		CREATE INDEX idx_devices_status
+		ON devices(status)
+	`); err != nil {
+		return fmt.Errorf("cannot create devices status index: %w", err)
 	}
 
 	return nil

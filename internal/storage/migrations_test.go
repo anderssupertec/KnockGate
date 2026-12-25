@@ -28,7 +28,7 @@ func TestMigrateCreatesInitialSchema(t *testing.T) {
 		t.Fatalf("schema version = %d, want %d", version, currentSchemaVersion)
 	}
 
-	for _, table := range []string{"schema_metadata", "devices"} {
+	for _, table := range []string{"schema_metadata", "devices", "resources", "access_policies"} {
 		var name string
 
 		err := db.QueryRow(`
@@ -110,6 +110,11 @@ func migrationSequence(first migration) []migration {
 			name:    "second_migration",
 			up:      noOpMigration,
 		},
+		{
+			version: 3,
+			name:    "third_migration",
+			up:      noOpMigration,
+		},
 	}
 }
 
@@ -189,6 +194,7 @@ func TestValidateMigrationsRejectsInvalidSequence(t *testing.T) {
 			migrations: []migration{
 				{version: 1, name: "first", up: noOpMigration},
 				{version: 1, name: "duplicate", up: noOpMigration},
+				{version: 3, name: "third", up: noOpMigration},
 			},
 		},
 		{
@@ -196,6 +202,7 @@ func TestValidateMigrationsRejectsInvalidSequence(t *testing.T) {
 			migrations: []migration{
 				{version: 1, name: "missing_handler", up: nil},
 				{version: 2, name: "second", up: noOpMigration},
+				{version: 3, name: "third", up: noOpMigration},
 			},
 		},
 		{
@@ -203,6 +210,7 @@ func TestValidateMigrationsRejectsInvalidSequence(t *testing.T) {
 			migrations: []migration{
 				{version: 1, name: "", up: noOpMigration},
 				{version: 2, name: "second", up: noOpMigration},
+				{version: 3, name: "third", up: noOpMigration},
 			},
 		},
 		{
@@ -210,6 +218,7 @@ func TestValidateMigrationsRejectsInvalidSequence(t *testing.T) {
 			migrations: []migration{
 				{version: 2, name: "wrong_version", up: noOpMigration},
 				{version: 2, name: "second", up: noOpMigration},
+				{version: 3, name: "third", up: noOpMigration},
 			},
 		},
 	}
@@ -288,5 +297,52 @@ func TestCancelledMigrationRollsBack(t *testing.T) {
 
 	if version != 0 {
 		t.Fatalf("schema version = %d after cancellation, want 0", version)
+	}
+}
+
+func TestMigrateUpgradesExistingVersionTwoDatabase(t *testing.T) {
+	db, err := OpenSQLite(":memory:")
+	if err != nil {
+		t.Fatalf("OpenSQLite() error = %v", err)
+	}
+	defer db.Close()
+
+	tx, err := db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := initializeSchema(context.Background(), tx); err != nil {
+		t.Fatal(err)
+	}
+	if err := createDevicesTable(context.Background(), tx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.Exec(`PRAGMA user_version = 2`); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := db.Exec(`INSERT INTO devices (client_id,name,status,created_at,updated_at) VALUES (42,'existing','ACTIVE',100,100)`); err != nil {
+		t.Fatalf("cannot seed existing device: %v", err)
+	}
+	if err := migrate(context.Background(), db); err != nil {
+		t.Fatalf("migrate() error = %v", err)
+	}
+
+	var version int
+	if err := db.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil {
+		t.Fatal(err)
+	}
+	if version != 3 {
+		t.Fatalf("schema version = %d, want 3", version)
+	}
+	var deviceName string
+	if err := db.QueryRow(`SELECT name FROM devices WHERE client_id = 42`).Scan(&deviceName); err != nil {
+		t.Fatal(err)
+	}
+	if deviceName != "existing" {
+		t.Fatalf("existing device name = %q, want existing", deviceName)
 	}
 }

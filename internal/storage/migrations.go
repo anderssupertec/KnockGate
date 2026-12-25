@@ -7,7 +7,7 @@ import (
 	"fmt"
 )
 
-const currentSchemaVersion = 2
+const currentSchemaVersion = 3
 
 type migration struct {
 	version int
@@ -25,6 +25,11 @@ var migrations = []migration{
 		version: 2,
 		name:    "create_devices_table",
 		up:      createDevicesTable,
+	},
+	{
+		version: 3,
+		name:    "create_resources_and_access_policies",
+		up:      createResourcesAndAccessPolicies,
 	},
 }
 
@@ -212,5 +217,42 @@ func createDevicesTable(ctx context.Context, tx *sql.Tx) error {
 		return fmt.Errorf("cannot create devices status index: %w", err)
 	}
 
+	return nil
+}
+
+func createResourcesAndAccessPolicies(ctx context.Context, tx *sql.Tx) error {
+	if _, err := tx.ExecContext(ctx, `
+		CREATE TABLE resources (
+			resource_id TEXT PRIMARY KEY CHECK (length(resource_id) = 36),
+			name TEXT NOT NULL CHECK (length(trim(name)) BETWEEN 1 AND 128),
+			description TEXT NOT NULL CHECK (length(description) <= 1024),
+			destination TEXT NOT NULL CHECK (length(destination) BETWEEN 3 AND 64),
+			protocol TEXT NOT NULL CHECK (protocol IN ('TCP', 'UDP')),
+			port_start INTEGER NOT NULL CHECK (port_start BETWEEN 1 AND 65535),
+			port_end INTEGER NOT NULL CHECK (port_end BETWEEN port_start AND 65535),
+			enabled INTEGER NOT NULL CHECK (enabled IN (0, 1)),
+			created_at INTEGER NOT NULL,
+			updated_at INTEGER NOT NULL CHECK (updated_at >= created_at)
+		)
+	`); err != nil {
+		return fmt.Errorf("cannot create resources table: %w", err)
+	}
+
+	if _, err := tx.ExecContext(ctx, `
+		CREATE TABLE access_policies (
+			client_id INTEGER NOT NULL REFERENCES devices(client_id) ON DELETE RESTRICT,
+			resource_id TEXT NOT NULL REFERENCES resources(resource_id) ON DELETE RESTRICT,
+			effect TEXT NOT NULL CHECK (effect IN ('ALLOW', 'DENY')),
+			created_at INTEGER NOT NULL,
+			updated_at INTEGER NOT NULL CHECK (updated_at >= created_at),
+			PRIMARY KEY (client_id, resource_id)
+		)
+	`); err != nil {
+		return fmt.Errorf("cannot create access_policies table: %w", err)
+	}
+
+	if _, err := tx.ExecContext(ctx, `CREATE INDEX idx_access_policies_resource ON access_policies(resource_id)`); err != nil {
+		return fmt.Errorf("cannot create access policy resource index: %w", err)
+	}
 	return nil
 }

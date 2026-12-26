@@ -22,6 +22,11 @@ type CA struct {
 	PrivateKey  *ecdsa.PrivateKey
 }
 
+type IntermediateCARequest struct {
+	CSRDER     []byte
+	PrivateKey *ecdsa.PrivateKey
+}
+
 type DeviceCertificate struct {
 	ClientID    uint32
 	Certificate *x509.Certificate

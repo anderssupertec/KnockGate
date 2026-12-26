@@ -7,7 +7,7 @@ import (
 	"fmt"
 )
 
-const currentSchemaVersion = 3
+const currentSchemaVersion = 4
 
 type migration struct {
 	version int
@@ -30,6 +30,11 @@ var migrations = []migration{
 		version: 3,
 		name:    "create_resources_and_access_policies",
 		up:      createResourcesAndAccessPolicies,
+	},
+	{
+		version: 4,
+		name:    "create_device_credentials",
+		up:      createDeviceCredentials,
 	},
 }
 
@@ -254,5 +259,22 @@ func createResourcesAndAccessPolicies(ctx context.Context, tx *sql.Tx) error {
 	if _, err := tx.ExecContext(ctx, `CREATE INDEX idx_access_policies_resource ON access_policies(resource_id)`); err != nil {
 		return fmt.Errorf("cannot create access policy resource index: %w", err)
 	}
+	return nil
+}
+
+func createDeviceCredentials(ctx context.Context, tx *sql.Tx) error {
+	if _, err := tx.ExecContext(ctx, `
+		CREATE TABLE device_credentials (
+			client_id INTEGER PRIMARY KEY
+				REFERENCES devices(client_id) ON DELETE CASCADE,
+			format_version INTEGER NOT NULL CHECK (format_version > 0),
+			nonce BLOB NOT NULL CHECK (length(nonce) = 12),
+			ciphertext BLOB NOT NULL CHECK (length(ciphertext) >= 48),
+			created_at INTEGER NOT NULL
+		)
+	`); err != nil {
+		return fmt.Errorf("cannot create device_credentials table: %w", err)
+	}
+
 	return nil
 }

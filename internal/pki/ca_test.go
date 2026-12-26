@@ -243,3 +243,59 @@ func TestCreateIntermediateCADoesNotOutliveRoot(t *testing.T) {
 		t.Fatal("intermediate certificate outlives root certificate")
 	}
 }
+
+func TestOfflineIntermediateCAWorkflow(t *testing.T) {
+	root, err := CreateRootCA(CAConfig{CommonName: "KnockGate Offline Root CA"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	config := CAConfig{
+		CommonName: "KnockGate Online Intermediate CA",
+		Validity:   30 * 24 * time.Hour,
+	}
+	request, err := CreateIntermediateCARequest(config)
+	if err != nil {
+		t.Fatalf("CreateIntermediateCARequest() error = %v", err)
+	}
+
+	certificateDER, err := SignIntermediateCSR(root, request.CSRDER, config)
+	if err != nil {
+		t.Fatalf("SignIntermediateCSR() error = %v", err)
+	}
+
+	intermediate, err := CompleteIntermediateCA(request, certificateDER, root.Certificate)
+	if err != nil {
+		t.Fatalf("CompleteIntermediateCA() error = %v", err)
+	}
+	if !intermediate.Certificate.IsCA {
+		t.Fatal("completed intermediate certificate is not a CA")
+	}
+	if err := intermediate.Certificate.CheckSignatureFrom(root.Certificate); err != nil {
+		t.Fatalf("intermediate certificate is not signed by Root CA: %v", err)
+	}
+}
+
+func TestCompleteIntermediateCARejectsMismatchedPrivateKey(t *testing.T) {
+	root, err := CreateRootCA(CAConfig{CommonName: "KnockGate Offline Root CA"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	config := CAConfig{CommonName: "KnockGate Online Intermediate CA"}
+	request, err := CreateIntermediateCARequest(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	certificateDER, err := SignIntermediateCSR(root, request.CSRDER, config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wrongKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request.PrivateKey = wrongKey
+	if _, err := CompleteIntermediateCA(request, certificateDER, root.Certificate); err == nil {
+		t.Fatal("CompleteIntermediateCA() accepted a mismatched private key")
+	}
+}

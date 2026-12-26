@@ -28,7 +28,7 @@ func TestMigrateCreatesInitialSchema(t *testing.T) {
 		t.Fatalf("schema version = %d, want %d", version, currentSchemaVersion)
 	}
 
-	for _, table := range []string{"schema_metadata", "devices", "resources", "access_policies"} {
+	for _, table := range []string{"schema_metadata", "devices", "resources", "access_policies", "device_credentials"} {
 		var name string
 
 		err := db.QueryRow(`
@@ -113,6 +113,11 @@ func migrationSequence(first migration) []migration {
 		{
 			version: 3,
 			name:    "third_migration",
+			up:      noOpMigration,
+		},
+		{
+			version: 4,
+			name:    "fourth_migration",
 			up:      noOpMigration,
 		},
 	}
@@ -335,8 +340,8 @@ func TestMigrateUpgradesExistingVersionTwoDatabase(t *testing.T) {
 	if err := db.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil {
 		t.Fatal(err)
 	}
-	if version != 3 {
-		t.Fatalf("schema version = %d, want 3", version)
+	if version != 4 {
+		t.Fatalf("schema version = %d, want 4", version)
 	}
 	var deviceName string
 	if err := db.QueryRow(`SELECT name FROM devices WHERE client_id = 42`).Scan(&deviceName); err != nil {

@@ -1,21 +1,26 @@
 package identity
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/anderssupertec/KnockGate/internal/securestore"
 )
 
 type testDeviceRepository struct {
-	mu      sync.Mutex
-	devices map[uint32]Device
+	mu          sync.Mutex
+	devices     map[uint32]Device
+	credentials map[uint32]securestore.EncryptedValue
 }
 
 func newTestDeviceRepository() *testDeviceRepository {
 	return &testDeviceRepository{
-		devices: make(map[uint32]Device),
+		devices:     make(map[uint32]Device),
+		credentials: make(map[uint32]securestore.EncryptedValue),
 	}
 }
 
@@ -36,6 +41,36 @@ func (r *testDeviceRepository) CreateDevice(
 
 	r.devices[device.ClientID] = device
 	return nil
+}
+
+func (r *testDeviceRepository) CreateDeviceWithCredential(
+	ctx context.Context,
+	device Device,
+	credential securestore.EncryptedValue,
+) error {
+	if err := r.CreateDevice(ctx, device); err != nil {
+		return err
+	}
+	r.mu.Lock()
+	r.credentials[device.ClientID] = credential
+	r.mu.Unlock()
+	return nil
+}
+
+func (r *testDeviceRepository) GetDeviceCredential(
+	ctx context.Context,
+	clientID uint32,
+) (securestore.EncryptedValue, error) {
+	if err := ctx.Err(); err != nil {
+		return securestore.EncryptedValue{}, err
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	credential, exists := r.credentials[clientID]
+	if !exists {
+		return securestore.EncryptedValue{}, ErrCredentialUnavailable
+	}
+	return credential, nil
 }
 
 func (r *testDeviceRepository) GetDevice(
@@ -86,20 +121,24 @@ func (r *testDeviceRepository) UpdateDeviceStatus(
 	device.RevokedAt = revokedAt
 
 	r.devices[clientID] = device
+	if newStatus == DeviceStatusRevoked {
+		delete(r.credentials, clientID)
+	}
 	return nil
 }
 
 func TestRegisterDevice(t *testing.T) {
 	repository := newTestDeviceRepository()
-	manager := NewManager(repository)
+	manager := NewManager(repository, testProtector(t))
 
-	device, err := manager.RegisterDevice(
+	bundle, err := manager.RegisterDevice(
 		context.Background(),
 		"  Test Laptop  ",
 	)
 	if err != nil {
 		t.Fatalf("RegisterDevice() error = %v", err)
 	}
+	device := bundle.Device
 
 	if device.ClientID == 0 {
 		t.Fatal("RegisterDevice() returned zero ClientID")
@@ -145,7 +184,7 @@ func TestRegisterDeviceRetriesClientIDCollision(t *testing.T) {
 		t.Fatalf("cannot create existing device: %v", err)
 	}
 
-	manager := NewManager(repository)
+	manager := NewManager(repository, testProtector(t))
 
 	ids := []uint32{100, 200}
 	generationCalls := 0
@@ -161,13 +200,14 @@ func TestRegisterDeviceRetriesClientIDCollision(t *testing.T) {
 		return id, nil
 	}
 
-	device, err := manager.RegisterDevice(
+	bundle, err := manager.RegisterDevice(
 		context.Background(),
 		"New Device",
 	)
 	if err != nil {
 		t.Fatalf("RegisterDevice() error = %v", err)
 	}
+	device := bundle.Device
 
 	if device.ClientID != 200 {
 		t.Fatalf("ClientID = %d, want 200", device.ClientID)
@@ -179,7 +219,7 @@ func TestRegisterDeviceRetriesClientIDCollision(t *testing.T) {
 }
 
 func TestRegisterDeviceRejectsEmptyName(t *testing.T) {
-	manager := NewManager(newTestDeviceRepository())
+	manager := NewManager(newTestDeviceRepository(), testProtector(t))
 
 	_, err := manager.RegisterDevice(context.Background(), "   ")
 	if !errors.Is(err, ErrInvalidDeviceName) {
@@ -202,7 +242,7 @@ func TestRegisterDeviceStopsAfterCollisionLimit(t *testing.T) {
 		t.Fatalf("cannot create existing device: %v", err)
 	}
 
-	manager := NewManager(repository)
+	manager := NewManager(repository, testProtector(t))
 
 	generationCalls := 0
 	manager.generateClient = func() (uint32, error) {
@@ -287,15 +327,16 @@ func TestDeviceStateTransitions(t *testing.T) {
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			repository := newTestDeviceRepository()
-			manager := NewManager(repository)
+			manager := NewManager(repository, testProtector(t))
 
-			device, err := manager.RegisterDevice(
+			bundle, err := manager.RegisterDevice(
 				context.Background(),
 				"Test Device",
 			)
 			if err != nil {
 				t.Fatalf("RegisterDevice() error = %v", err)
 			}
+			device := bundle.Device
 
 			if test.prepare != nil {
 				if err := test.prepare(manager, device.ClientID); err != nil {
@@ -332,15 +373,16 @@ func TestDeviceStateTransitions(t *testing.T) {
 
 func TestRevokedDeviceCannotBeReactivated(t *testing.T) {
 	repository := newTestDeviceRepository()
-	manager := NewManager(repository)
+	manager := NewManager(repository, testProtector(t))
 
-	device, err := manager.RegisterDevice(
+	bundle, err := manager.RegisterDevice(
 		context.Background(),
 		"Test Device",
 	)
 	if err != nil {
 		t.Fatalf("RegisterDevice() error = %v", err)
 	}
+	device := bundle.Device
 
 	if err := manager.RevokeDevice(context.Background(), device.ClientID); err != nil {
 		t.Fatalf("RevokeDevice() error = %v", err)
@@ -359,15 +401,16 @@ func TestRevokedDeviceCannotBeReactivated(t *testing.T) {
 
 func TestDisabledDeviceCannotBeActivated(t *testing.T) {
 	repository := newTestDeviceRepository()
-	manager := NewManager(repository)
+	manager := NewManager(repository, testProtector(t))
 
-	device, err := manager.RegisterDevice(
+	bundle, err := manager.RegisterDevice(
 		context.Background(),
 		"Test Device",
 	)
 	if err != nil {
 		t.Fatalf("RegisterDevice() error = %v", err)
 	}
+	device := bundle.Device
 
 	if err := manager.ActivateDevice(context.Background(), device.ClientID); err != nil {
 		t.Fatalf("ActivateDevice() error = %v", err)
@@ -385,15 +428,16 @@ func TestDisabledDeviceCannotBeActivated(t *testing.T) {
 
 func TestConcurrentActivationAllowsOnlyOneTransition(t *testing.T) {
 	repository := newTestDeviceRepository()
-	manager := NewManager(repository)
+	manager := NewManager(repository, testProtector(t))
 
-	device, err := manager.RegisterDevice(
+	bundle, err := manager.RegisterDevice(
 		context.Background(),
 		"Test Device",
 	)
 	if err != nil {
 		t.Fatalf("RegisterDevice() error = %v", err)
 	}
+	device := bundle.Device
 
 	const workers = 16
 
@@ -439,7 +483,7 @@ func TestConcurrentActivationAllowsOnlyOneTransition(t *testing.T) {
 }
 
 func TestManagerRejectsNilContext(t *testing.T) {
-	manager := NewManager(newTestDeviceRepository())
+	manager := NewManager(newTestDeviceRepository(), testProtector(t))
 
 	_, err := manager.RegisterDevice(nil, "Test Device")
 	if !errors.Is(err, ErrInvalidContext) {
@@ -448,10 +492,66 @@ func TestManagerRejectsNilContext(t *testing.T) {
 }
 
 func TestManagerRejectsNilRepository(t *testing.T) {
-	manager := NewManager(nil)
+	manager := NewManager(nil, testProtector(t))
 
 	_, err := manager.RegisterDevice(context.Background(), "Test Device")
 	if !errors.Is(err, ErrRepositoryUnavailable) {
 		t.Fatalf("RegisterDevice() error = %v, want ErrRepositoryUnavailable", err)
+	}
+}
+
+func testProtector(t *testing.T) *securestore.AESGCMProtector {
+	t.Helper()
+	protector, err := securestore.NewAESGCMProtector(bytes.Repeat([]byte{0x5a}, securestore.AES256KeySize))
+	if err != nil {
+		t.Fatalf("NewAESGCMProtector() error = %v", err)
+	}
+	return protector
+}
+
+func TestKnockKeyIsOnlyAvailableForActiveDevice(t *testing.T) {
+	repository := newTestDeviceRepository()
+	manager := NewManager(repository, testProtector(t))
+	bundle, err := manager.RegisterDevice(context.Background(), "Test Device")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	called := false
+	err = manager.WithKnockKey(context.Background(), bundle.Device.ClientID, func([]byte) error {
+		called = true
+		return nil
+	})
+	if !errors.Is(err, ErrDeviceNotActive) || called {
+		t.Fatalf("WithKnockKey() error = %v, callback called = %v", err, called)
+	}
+
+	if err := manager.ActivateDevice(context.Background(), bundle.Device.ClientID); err != nil {
+		t.Fatal(err)
+	}
+
+	err = manager.WithKnockKey(context.Background(), bundle.Device.ClientID, func(key []byte) error {
+		if len(key) != KnockKeySize {
+			t.Fatalf("key length = %d, want %d", len(key), KnockKeySize)
+		}
+		if !bytes.Equal(key, bundle.KnockKey[:]) {
+			t.Fatal("retrieved KnockKey does not match provisioning key")
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("WithKnockKey() error = %v", err)
+	}
+
+	if err := manager.RevokeDevice(context.Background(), bundle.Device.ClientID); err != nil {
+		t.Fatal(err)
+	}
+	called = false
+	err = manager.WithKnockKey(context.Background(), bundle.Device.ClientID, func([]byte) error {
+		called = true
+		return nil
+	})
+	if !errors.Is(err, ErrDeviceNotActive) || called {
+		t.Fatalf("revoked WithKnockKey() error = %v, callback called = %v", err, called)
 	}
 }

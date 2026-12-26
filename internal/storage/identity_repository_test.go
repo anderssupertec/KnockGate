@@ -1,11 +1,14 @@
 package storage
 
 import (
+	"bytes"
 	"context"
+	"database/sql"
 	"errors"
 	"testing"
 
 	"github.com/anderssupertec/KnockGate/internal/identity"
+	"github.com/anderssupertec/KnockGate/internal/securestore"
 )
 
 func TestIdentityManagerWithSQLiteRepository(t *testing.T) {
@@ -16,14 +19,19 @@ func TestIdentityManagerWithSQLiteRepository(t *testing.T) {
 	defer store.Close()
 
 	repository := NewIdentityRepository(store)
-	manager := identity.NewManager(repository)
+	protector, err := securestore.NewAESGCMProtector(make([]byte, securestore.AES256KeySize))
+	if err != nil {
+		t.Fatalf("NewAESGCMProtector() error = %v", err)
+	}
+	manager := identity.NewManager(repository, protector)
 	ctx := context.Background()
 
-	device, err := manager.RegisterDevice(ctx, "Test Laptop")
+	bundle, err := manager.RegisterDevice(ctx, "Test Laptop")
 	if err != nil {
 		t.Fatalf("RegisterDevice() error = %v", err)
 	}
 
+	device := bundle.Device
 	if device.Status != identity.DeviceStatusPending {
 		t.Fatalf("initial status = %q, want PENDING", device.Status)
 	}
@@ -80,5 +88,60 @@ func TestIdentityManagerWithSQLiteRepository(t *testing.T) {
 			"activation after revocation error = %v, want ErrInvalidStateTransition",
 			err,
 		)
+	}
+}
+
+func TestIdentityRepositoryPersistsOnlyEncryptedKnockKey(t *testing.T) {
+	store, err := OpenStore(context.Background(), ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	protector, err := securestore.NewAESGCMProtector(bytes.Repeat([]byte{0x31}, securestore.AES256KeySize))
+	if err != nil {
+		t.Fatal(err)
+	}
+	manager := identity.NewManager(NewIdentityRepository(store), protector)
+	bundle, err := manager.RegisterDevice(context.Background(), "Encrypted Device")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var plaintextMatches int
+	err = store.WithDB(func(db *sql.DB) error {
+		return db.QueryRow(`SELECT count(*) FROM device_credentials WHERE ciphertext = ?`, bundle.KnockKey[:]).Scan(&plaintextMatches)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if plaintextMatches != 0 {
+		t.Fatal("plaintext KnockKey was persisted")
+	}
+
+	if err := manager.ActivateDevice(context.Background(), bundle.Device.ClientID); err != nil {
+		t.Fatal(err)
+	}
+	if err := manager.WithKnockKey(context.Background(), bundle.Device.ClientID, func(key []byte) error {
+		if !bytes.Equal(key, bundle.KnockKey[:]) {
+			t.Fatal("persisted KnockKey does not match provisioning value")
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("WithKnockKey() error = %v", err)
+	}
+
+	if err := manager.RevokeDevice(context.Background(), bundle.Device.ClientID); err != nil {
+		t.Fatal(err)
+	}
+	var credentialCount int
+	err = store.WithDB(func(db *sql.DB) error {
+		return db.QueryRow(`SELECT count(*) FROM device_credentials WHERE client_id = ?`, bundle.Device.ClientID).Scan(&credentialCount)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if credentialCount != 0 {
+		t.Fatal("revoked device credential was not deleted")
 	}
 }
